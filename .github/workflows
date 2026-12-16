@@ -1,0 +1,1614 @@
+name: Build APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: debug-keystore-v1
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/mysms/app
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "MySMS"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.mysms.app"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.mysms.app"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 3
+                  versionName = "3.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-feature android:name="android.hardware.telephony" android:required="false" />
+              <uses-permission android:name="android.permission.READ_SMS" />
+              <uses-permission android:name="android.permission.SEND_SMS" />
+              <uses-permission android:name="android.permission.RECEIVE_SMS" />
+              <uses-permission android:name="android.permission.RECEIVE_MMS" />
+              <uses-permission android:name="android.permission.RECEIVE_WAP_PUSH" />
+              <uses-permission android:name="android.permission.READ_CONTACTS" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <application
+                  android:label="رسائلي"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.SEND" />
+                          <action android:name="android.intent.action.SENDTO" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <category android:name="android.intent.category.BROWSABLE" />
+                          <data android:scheme="sms" />
+                          <data android:scheme="smsto" />
+                          <data android:scheme="mms" />
+                          <data android:scheme="mmsto" />
+                      </intent-filter>
+                  </activity>
+
+                  <receiver
+                      android:name=".SmsReceiver"
+                      android:exported="true"
+                      android:permission="android.permission.BROADCAST_SMS">
+                      <intent-filter>
+                          <action android:name="android.provider.Telephony.SMS_DELIVER" />
+                      </intent-filter>
+                  </receiver>
+
+                  <receiver
+                      android:name=".MmsReceiver"
+                      android:exported="true"
+                      android:permission="android.permission.BROADCAST_WAP_PUSH">
+                      <intent-filter>
+                          <action android:name="android.provider.Telephony.WAP_PUSH_DELIVER" />
+                          <data android:mimeType="application/vnd.wap.mms-message" />
+                      </intent-filter>
+                  </receiver>
+
+                  <service
+                      android:name=".RespondService"
+                      android:exported="true"
+                      android:permission="android.permission.SEND_RESPOND_VIA_MESSAGE">
+                      <intent-filter>
+                          <action android:name="android.intent.action.RESPOND_VIA_MESSAGE" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <data android:scheme="sms" />
+                          <data android:scheme="smsto" />
+                          <data android:scheme="mms" />
+                          <data android:scheme="mmsto" />
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/mysms/app/Sms.kt <<'EOF'
+          package com.mysms.app
+
+          import android.content.Context
+          import android.net.Uri
+          import android.provider.ContactsContract
+          import android.provider.Telephony
+
+          data class Msg(
+              val id: Long,
+              val address: String,
+              val body: String,
+              val date: Long,
+              val sent: Boolean,
+              val read: Boolean
+          )
+
+          data class Contact(val name: String, val number: String)
+
+          object Sms {
+              fun key(a: String): String {
+                  val d = a.filter { it.isDigit() }
+                  return if (d.length >= 7) d.takeLast(9) else a
+              }
+
+              // يضع علامة اتجاه حتى تظهر علامة + في أول الرقم داخل الواجهة العربية
+              fun disp(a: String): String =
+                  if (a.isNotEmpty() && (a[0] == '+' || a[0].isDigit())) "\u200E" + a else a
+
+              fun isDefault(c: Context): Boolean =
+                  Telephony.Sms.getDefaultSmsPackage(c) == c.packageName
+
+              fun loadAll(c: Context, limit: Int = 5000): List<Msg> {
+                  val list = ArrayList<Msg>()
+                  try {
+                      val cur = c.contentResolver.query(
+                          Telephony.Sms.CONTENT_URI,
+                          arrayOf("_id", "address", "body", "date", "type", "read"),
+                          null, null, "date DESC"
+                      )
+                      cur?.use {
+                          while (it.moveToNext() && list.size < limit) {
+                              val type = it.getInt(4)
+                              if (type == Telephony.Sms.MESSAGE_TYPE_DRAFT) continue
+                              list.add(
+                                  Msg(
+                                      it.getLong(0),
+                                      it.getString(1) ?: "?",
+                                      it.getString(2) ?: "",
+                                      it.getLong(3),
+                                      type != Telephony.Sms.MESSAGE_TYPE_INBOX,
+                                      it.getInt(5) == 1
+                                  )
+                              )
+                          }
+                      }
+                  } catch (e: Exception) {
+                  }
+                  return list
+              }
+
+              fun contacts(c: Context): List<Contact> {
+                  val l = ArrayList<Contact>()
+                  try {
+                      val cur = c.contentResolver.query(
+                          ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                          arrayOf(
+                              ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                              ContactsContract.CommonDataKinds.Phone.NUMBER
+                          ),
+                          null, null,
+                          ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " COLLATE LOCALIZED ASC"
+                      )
+                      cur?.use {
+                          while (it.moveToNext()) {
+                              val n = it.getString(0) ?: continue
+                              val num = it.getString(1) ?: continue
+                              l.add(Contact(n, num))
+                          }
+                      }
+                  } catch (e: Exception) {
+                  }
+                  return l
+              }
+
+              fun nameFor(c: Context, addr: String): String? {
+                  return try {
+                      val uri = Uri.withAppendedPath(
+                          ContactsContract.PhoneLookup.CONTENT_FILTER_URI,
+                          Uri.encode(addr)
+                      )
+                      c.contentResolver.query(
+                          uri,
+                          arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME),
+                          null, null, null
+                      )?.use { if (it.moveToFirst()) it.getString(0) else null }
+                  } catch (e: Exception) {
+                      null
+                  }
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/mysms/app/Prefs.kt <<'EOF'
+          package com.mysms.app
+
+          import android.content.Context
+          import android.graphics.Color
+          import java.security.MessageDigest
+
+          object Prefs {
+              const val THEME = "theme"
+              const val ACCENT = "accent"
+              const val TEXT = "text"
+              const val NOTIF = "notif"
+              const val PREVIEW = "preview"
+              const val SIGN = "sign"
+              const val CONFIRM = "confirm"
+              const val H24 = "h24"
+              const val COUNTER = "counter"
+              const val UNREAD_FIRST = "unreadFirst"
+              const val LIMIT = "limit"
+              const val MARK_READ = "markRead"
+              const val NAMES = "names"
+              const val SECURE = "secure"
+              const val PIN = "pin"
+              const val BLOCKED = "blocked"
+
+              val ACCENT_NAMES = arrayOf("أخضر", "أزرق", "بنفسجي", "أحمر", "برتقالي", "رمادي")
+              private val ACCENT_HEX = arrayOf("#1B8A5A", "#1565C0", "#6A1B9A", "#C62828", "#E65100", "#37474F")
+
+              fun accentColor(i: Int): Int = Color.parseColor(ACCENT_HEX[i.coerceIn(0, ACCENT_HEX.size - 1)])
+
+              private fun sp(c: Context) = c.getSharedPreferences("settings", Context.MODE_PRIVATE)
+
+              fun int(c: Context, k: String, d: Int): Int = sp(c).getInt(k, d)
+              fun setInt(c: Context, k: String, v: Int) {
+                  sp(c).edit().putInt(k, v).apply()
+              }
+
+              fun bool(c: Context, k: String, d: Boolean): Boolean = sp(c).getBoolean(k, d)
+              fun setBool(c: Context, k: String, v: Boolean) {
+                  sp(c).edit().putBoolean(k, v).apply()
+              }
+
+              fun str(c: Context, k: String, d: String): String = sp(c).getString(k, d) ?: d
+              fun setStr(c: Context, k: String, v: String) {
+                  sp(c).edit().putString(k, v).apply()
+              }
+
+              private fun hash(pin: String): String {
+                  val md = MessageDigest.getInstance("SHA-256")
+                  return md.digest(("mysms" + pin).toByteArray()).joinToString("") { "%02x".format(it) }
+              }
+
+              fun pinSet(c: Context): Boolean = str(c, PIN, "").isNotEmpty()
+
+              fun setPin(c: Context, pin: String) {
+                  setStr(c, PIN, if (pin.isEmpty()) "" else hash(pin))
+              }
+
+              fun checkPin(c: Context, pin: String): Boolean = str(c, PIN, "") == hash(pin)
+
+              fun blocked(c: Context): List<String> {
+                  val s = sp(c).getStringSet(BLOCKED, emptySet()) ?: emptySet()
+                  return s.toList().sorted()
+              }
+
+              fun block(c: Context, n: String) {
+                  val s = HashSet(sp(c).getStringSet(BLOCKED, emptySet()) ?: emptySet())
+                  s.add(n.trim())
+                  sp(c).edit().putStringSet(BLOCKED, s).apply()
+              }
+
+              fun unblock(c: Context, n: String) {
+                  val s = HashSet(sp(c).getStringSet(BLOCKED, emptySet()) ?: emptySet())
+                  s.remove(n)
+                  sp(c).edit().putStringSet(BLOCKED, s).apply()
+              }
+
+              fun isBlocked(c: Context, addr: String): Boolean {
+                  val k = Sms.key(addr)
+                  return blocked(c).any { Sms.key(it) == k }
+              }
+
+              fun reset(c: Context) {
+                  val pin = str(c, PIN, "")
+                  val bl = HashSet(sp(c).getStringSet(BLOCKED, emptySet()) ?: emptySet())
+                  val e = sp(c).edit().clear()
+                  e.putString(PIN, pin)
+                  e.putStringSet(BLOCKED, bl)
+                  e.apply()
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/mysms/app/Receivers.kt <<'EOF'
+          package com.mysms.app
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.BroadcastReceiver
+          import android.content.ContentValues
+          import android.content.Context
+          import android.content.Intent
+          import android.os.Build
+          import android.os.IBinder
+          import android.provider.Telephony
+
+          object Notifier {
+              fun ensureChannel(c: Context) {
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      val nm = c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      nm.createNotificationChannel(
+                          NotificationChannel("sms", "الرسائل", NotificationManager.IMPORTANCE_HIGH)
+                      )
+                  }
+              }
+
+              @Suppress("DEPRECATION")
+              fun show(c: Context, addr: String, body: String) {
+                  if (!Prefs.bool(c, Prefs.NOTIF, true)) return
+                  try {
+                      ensureChannel(c)
+                      val nm = c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      val i = Intent(c, MainActivity::class.java)
+                      i.putExtra("addr", addr)
+                      i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                      val id = Sms.key(addr).hashCode()
+                      val pi = PendingIntent.getActivity(
+                          c, id, i,
+                          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                      )
+                      val text = if (Prefs.bool(c, Prefs.PREVIEW, true)) body else "رسالة جديدة"
+                      val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(c, "sms")
+                      else Notification.Builder(c)
+                      b.setSmallIcon(android.R.drawable.stat_notify_chat)
+                      b.setContentTitle(Sms.nameFor(c, addr) ?: Sms.disp(addr))
+                      b.setContentText(text)
+                      b.setStyle(Notification.BigTextStyle().bigText(text))
+                      b.setContentIntent(pi)
+                      b.setAutoCancel(true)
+                      nm.notify(id, b.build())
+                  } catch (e: Exception) {
+                  }
+              }
+          }
+
+          class SmsReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  val parts = Telephony.Sms.Intents.getMessagesFromIntent(intent) ?: return
+                  if (parts.isEmpty()) return
+                  val addr = parts[0].originatingAddress ?: "?"
+                  if (Prefs.isBlocked(context, addr)) return
+                  val body = parts.joinToString("") { it.messageBody ?: "" }
+                  val v = ContentValues()
+                  v.put(Telephony.Sms.ADDRESS, addr)
+                  v.put(Telephony.Sms.BODY, body)
+                  v.put(Telephony.Sms.DATE, System.currentTimeMillis())
+                  v.put(Telephony.Sms.READ, 0)
+                  v.put(Telephony.Sms.SEEN, 0)
+                  try {
+                      context.contentResolver.insert(Telephony.Sms.Inbox.CONTENT_URI, v)
+                  } catch (e: Exception) {
+                  }
+                  Notifier.show(context, addr, body)
+              }
+          }
+
+          class MmsReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  // MMS غير مدعوم حاليا
+              }
+          }
+
+          class RespondService : Service() {
+              override fun onBind(intent: Intent?): IBinder? = null
+          }
+          EOF
+          cat > app/src/main/java/com/mysms/app/MainActivity.kt <<'EOF'
+          package com.mysms.app
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.app.role.RoleManager
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.ContentValues
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.content.res.Configuration
+          import android.database.ContentObserver
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.provider.Telephony
+          import android.telephony.SmsManager
+          import android.text.Editable
+          import android.text.InputType
+          import android.text.TextUtils
+          import android.text.TextWatcher
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.Switch
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          class MainActivity : Activity() {
+
+              private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+              private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+              private var fmtObj = SimpleDateFormat("d/M HH:mm", Locale.getDefault())
+
+              // screens: 0 list, 1 thread, 2 contacts, 3 permissions, 4 crash, 5 lock, 6 settings
+              private lateinit var root: LinearLayout
+              private var screen = 3
+              private var currentAddr: String? = null
+              private var msgBox: LinearLayout? = null
+              private var scroll: ScrollView? = null
+              private var listBox: LinearLayout? = null
+              private var settingsScroll: ScrollView? = null
+              private var listQuery = ""
+              private var threads = LinkedHashMap<String, MutableList<Msg>>()
+              private var contactsList: List<Contact> = emptyList()
+              private val names = HashMap<String, String>()
+              private val localSent = mutableListOf<Msg>()
+              private var pendingAddr: String? = null
+              private var pendingBody: String? = null
+              private var observing = false
+              private var unlocked = false
+              private var internalLaunch = false
+              private val handler = Handler(Looper.getMainLooper())
+              private val refreshRun = Runnable { refresh() }
+              private val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+                  override fun onChange(selfChange: Boolean) {
+                      handler.removeCallbacks(refreshRun)
+                      handler.postDelayed(refreshRun, 400)
+                  }
+              }
+
+              // ---------- helpers: look & feel ----------
+
+              private fun dp(n: Int): Int = (n * resources.displayMetrics.density).toInt()
+
+              private fun toast(s: String) {
+                  Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+              }
+
+              private fun isDark(): Boolean {
+                  val t = Prefs.int(this, Prefs.THEME, 0)
+                  val night = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                      Configuration.UI_MODE_NIGHT_YES
+                  return t == 2 || (t == 0 && night)
+              }
+
+              private fun accent(): Int = Prefs.accentColor(Prefs.int(this, Prefs.ACCENT, 0))
+              private fun bg(): Int = if (isDark()) Color.parseColor("#121212") else Color.WHITE
+              private fun fg(): Int = if (isDark()) Color.parseColor("#EEEEEE") else Color.BLACK
+              private fun fg2(): Int = if (isDark()) Color.parseColor("#BBBBBB") else Color.DKGRAY
+              private fun fg3(): Int = if (isDark()) Color.parseColor("#888888") else Color.GRAY
+              private fun lineColor(): Int = Color.parseColor(if (isDark()) "#2C2C2C" else "#DDDDDD")
+              private fun bubbleIn(): Int = Color.parseColor(if (isDark()) "#2A2A2A" else "#E8E8E8")
+
+              private fun sz(x: Float): Float {
+                  val f = floatArrayOf(0.85f, 1f, 1.15f, 1.3f)
+                  return x * f[Prefs.int(this, Prefs.TEXT, 1).coerceIn(0, 3)]
+              }
+
+              private fun tv(text: String, size: Float, color: Int, bold: Boolean = false): TextView {
+                  val t = TextView(this)
+                  t.text = text
+                  t.textSize = sz(size)
+                  t.setTextColor(color)
+                  t.textAlignment = View.TEXT_ALIGNMENT_VIEW_START
+                  if (bold) t.setTypeface(null, Typeface.BOLD)
+                  return t
+              }
+
+              private fun applySecure() {
+                  if (Prefs.bool(this, Prefs.SECURE, false)) {
+                      window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                  } else {
+                      window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                  }
+              }
+
+              private fun begin(s: Int) {
+                  screen = s
+                  root.removeAllViews()
+                  root.setBackgroundColor(bg())
+                  window.statusBarColor = accent()
+                  applySecure()
+                  fmtObj = SimpleDateFormat(
+                      if (Prefs.bool(this, Prefs.H24, true)) "d/M HH:mm" else "d/M hh:mm a",
+                      Locale.getDefault()
+                  )
+              }
+
+              private fun fmtTime(ms: Long): String = fmtObj.format(Date(ms))
+
+              private fun topBar(): LinearLayout {
+                  val bar = LinearLayout(this)
+                  bar.orientation = LinearLayout.HORIZONTAL
+                  bar.setBackgroundColor(accent())
+                  bar.gravity = Gravity.CENTER_VERTICAL
+                  bar.setPadding(dp(12), dp(10), dp(12), dp(10))
+                  return bar
+              }
+
+              private fun barBtn(text: String, onClick: () -> Unit): Button {
+                  val b = Button(this)
+                  b.text = text
+                  b.setOnClickListener { onClick() }
+                  return b
+              }
+
+              private fun divider(): View {
+                  val line = View(this)
+                  line.setBackgroundColor(lineColor())
+                  return line
+              }
+
+              private fun styleInput(et: EditText) {
+                  et.setTextColor(fg())
+                  et.setHintTextColor(fg3())
+              }
+
+              private fun searchBox(hint: String, initial: String, onChange: (String) -> Unit): EditText {
+                  val et = EditText(this)
+                  et.hint = hint
+                  et.setSingleLine(true)
+                  et.setText(initial)
+                  et.setPadding(dp(16), dp(10), dp(16), dp(10))
+                  styleInput(et)
+                  et.addTextChangedListener(object : TextWatcher {
+                      override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+                      override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
+                      override fun afterTextChanged(s: Editable?) {
+                          onChange(s?.toString() ?: "")
+                      }
+                  })
+                  return et
+              }
+
+              private fun row(
+                  title: String,
+                  sub: String?,
+                  body: String?,
+                  extra: String?,
+                  unread: Boolean,
+                  onClick: () -> Unit,
+                  onLong: (() -> Unit)?
+              ): LinearLayout {
+                  val item = LinearLayout(this)
+                  item.orientation = LinearLayout.VERTICAL
+                  item.setPadding(dp(16), dp(12), dp(16), dp(12))
+                  item.addView(tv(if (unread) "● " + title else title, 16f, fg(), true))
+                  if (sub != null) item.addView(tv(sub, 12f, accent()))
+                  if (body != null) {
+                      val t2 = tv(body, 14f, if (unread) fg() else fg2(), unread)
+                      t2.maxLines = 1
+                      t2.ellipsize = TextUtils.TruncateAt.END
+                      item.addView(t2)
+                  }
+                  if (extra != null) item.addView(tv(extra, 11f, fg3()))
+                  item.setOnClickListener { onClick() }
+                  if (onLong != null) {
+                      item.setOnLongClickListener {
+                          onLong()
+                          true
+                      }
+                  }
+                  return item
+              }
+
+              private fun emptyText(s: String): TextView {
+                  val e = tv(s, 14f, fg3())
+                  e.gravity = Gravity.CENTER
+                  e.setPadding(dp(24), dp(48), dp(24), dp(24))
+                  return e
+              }
+
+              // ---------- permissions ----------
+
+              private fun smsPerms() = arrayOf(
+                  Manifest.permission.READ_SMS,
+                  Manifest.permission.SEND_SMS,
+                  Manifest.permission.RECEIVE_SMS
+              )
+
+              private fun allPerms(): Array<String> {
+                  val l = mutableListOf(
+                      Manifest.permission.READ_SMS,
+                      Manifest.permission.SEND_SMS,
+                      Manifest.permission.RECEIVE_SMS,
+                      Manifest.permission.READ_CONTACTS
+                  )
+                  if (Build.VERSION.SDK_INT >= 33) l.add(Manifest.permission.POST_NOTIFICATIONS)
+                  return l.toTypedArray()
+              }
+
+              private fun hasPerms(): Boolean =
+                  smsPerms().all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+
+              private fun hasContacts(): Boolean =
+                  checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+
+              private fun askPerms() {
+                  internalLaunch = true
+                  requestPermissions(allPerms(), 1)
+              }
+
+              private fun ext(i: Intent) {
+                  try {
+                      internalLaunch = true
+                      startActivity(i)
+                  } catch (e: Exception) {
+                      toast("تعذر فتح الإعدادات")
+                  }
+              }
+
+              // ---------- lifecycle ----------
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  setContentView(root)
+                  Thread.setDefaultUncaughtExceptionHandler { _, e ->
+                      try {
+                          getSharedPreferences("crash", MODE_PRIVATE).edit()
+                              .putString("t", android.util.Log.getStackTraceString(e)).commit()
+                      } catch (x: Exception) {
+                      }
+                      android.os.Process.killProcess(android.os.Process.myPid())
+                      System.exit(1)
+                  }
+                  val saved = getSharedPreferences("crash", MODE_PRIVATE).getString("t", null)
+                  if (saved != null) {
+                      showCrash(saved)
+                      return
+                  }
+                  try {
+                      Notifier.ensureChannel(this)
+                      readIntent(intent)
+                      if (Prefs.pinSet(this)) showLock() else startUi()
+                  } catch (e: Throwable) {
+                      showCrash(android.util.Log.getStackTraceString(e))
+                  }
+              }
+
+              private fun startUi() {
+                  if (hasPerms()) {
+                      showList()
+                  } else {
+                      showInfo()
+                      askPerms()
+                  }
+              }
+
+              override fun onNewIntent(intent: Intent?) {
+                  super.onNewIntent(intent)
+                  setIntent(intent)
+                  readIntent(intent)
+                  if (!Prefs.pinSet(this) || unlocked) openPending()
+              }
+
+              private fun readIntent(i: Intent?) {
+                  if (i == null) return
+                  var a = i.getStringExtra("addr")
+                  if (a == null) {
+                      val d = i.data
+                      if (d != null) {
+                          a = Uri.decode(d.schemeSpecificPart ?: "").substringBefore('?').trim()
+                      }
+                  }
+                  if (!a.isNullOrEmpty()) pendingAddr = a
+                  pendingBody = i.getStringExtra("sms_body") ?: i.getStringExtra(Intent.EXTRA_TEXT)
+              }
+
+              private fun openPending() {
+                  val a = pendingAddr ?: return
+                  if (!hasPerms()) return
+                  pendingAddr = null
+                  showThread(a)
+              }
+
+              override fun onRequestPermissionsResult(
+                  requestCode: Int,
+                  permissions: Array<out String>,
+                  grantResults: IntArray
+              ) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+                  if (hasPerms()) showList() else showInfo()
+              }
+
+              @Suppress("DEPRECATION")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (!hasPerms()) return
+                  if (screen == 0) showList() else if (screen == 6) showSettings()
+              }
+
+              private fun ensureObserver() {
+                  if (hasPerms() && !observing) {
+                      contentResolver.registerContentObserver(Telephony.Sms.CONTENT_URI, true, observer)
+                      observing = true
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  internalLaunch = false
+                  if (screen == 4) return
+                  if (Prefs.pinSet(this) && !unlocked) {
+                      if (screen != 5) showLock()
+                      return
+                  }
+                  ensureObserver()
+                  if (hasPerms() && screen == 3) showList() else refresh()
+                  openPending()
+              }
+
+              override fun onPause() {
+                  super.onPause()
+                  if (observing) {
+                      contentResolver.unregisterContentObserver(observer)
+                      observing = false
+                  }
+              }
+
+              override fun onStop() {
+                  super.onStop()
+                  if (!internalLaunch && Prefs.pinSet(this)) unlocked = false
+              }
+
+              @Suppress("DEPRECATION")
+              override fun onBackPressed() {
+                  if (screen == 1 || screen == 2 || screen == 6) showList() else super.onBackPressed()
+              }
+
+              private fun refresh() {
+                  if (!hasPerms()) return
+                  if (screen == 0) {
+                      threads = loadThreads()
+                      renderList()
+                  } else if (screen == 1) {
+                      renderMessages()
+                  }
+              }
+
+              @Suppress("DEPRECATION")
+              private fun requestDefault() {
+                  try {
+                      internalLaunch = true
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          val rm = getSystemService(RoleManager::class.java)
+                          if (rm.isRoleAvailable(RoleManager.ROLE_SMS)) {
+                              startActivityForResult(rm.createRequestRoleIntent(RoleManager.ROLE_SMS), 2)
+                          }
+                      } else {
+                          val i = Intent(Telephony.Sms.Intents.ACTION_CHANGE_DEFAULT)
+                          i.putExtra(Telephony.Sms.Intents.EXTRA_PACKAGE_NAME, packageName)
+                          startActivityForResult(i, 2)
+                      }
+                  } catch (e: Exception) {
+                      toast("تعذر فتح إعدادات التطبيق الافتراضي")
+                  }
+              }
+
+              // ---------- simple screens ----------
+
+              private fun showCrash(text: String) {
+                  begin(4)
+                  val title = tv("حدث خطأ في التطبيق. اضغط نسخ الخطأ وأرسله لـ Claude", 16f, fg())
+                  title.setPadding(dp(16), dp(32), dp(16), dp(8))
+                  root.addView(title, LinearLayout.LayoutParams(MATCH, WRAP))
+                  root.addView(barBtn("نسخ الخطأ") {
+                      val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                      cm.setPrimaryClip(ClipData.newPlainText("crash", text))
+                      toast("تم النسخ")
+                  }, LinearLayout.LayoutParams(MATCH, WRAP))
+                  root.addView(barBtn("مسح والمحاولة من جديد") {
+                      getSharedPreferences("crash", MODE_PRIVATE).edit().clear().commit()
+                      recreate()
+                  }, LinearLayout.LayoutParams(MATCH, WRAP))
+                  val sv = ScrollView(this)
+                  val t = tv(text, 11f, fg2())
+                  t.setTextIsSelectable(true)
+                  t.setPadding(dp(16), dp(8), dp(16), dp(8))
+                  sv.addView(t, ViewGroup.LayoutParams(MATCH, WRAP))
+                  root.addView(sv, LinearLayout.LayoutParams(MATCH, 0, 1f))
+              }
+
+              private fun showInfo() {
+                  begin(3)
+                  currentAddr = null
+                  listBox = null
+                  val t = tv("التطبيق يحتاج صلاحية الرسائل وجهات الاتصال والإشعارات.", 18f, fg())
+                  t.gravity = Gravity.CENTER
+                  t.setPadding(dp(24), dp(48), dp(24), dp(24))
+                  root.addView(t, LinearLayout.LayoutParams(MATCH, WRAP))
+                  root.addView(barBtn("السماح") { askPerms() }, LinearLayout.LayoutParams(MATCH, WRAP))
+              }
+
+              private fun showLock() {
+                  begin(5)
+                  val t = tv("أدخل رمز القفل", 18f, fg())
+                  t.gravity = Gravity.CENTER
+                  t.setPadding(dp(24), dp(64), dp(24), dp(16))
+                  root.addView(t, LinearLayout.LayoutParams(MATCH, WRAP))
+                  val et = EditText(this)
+                  et.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                  et.gravity = Gravity.CENTER
+                  et.hint = "الرمز"
+                  styleInput(et)
+                  root.addView(et, LinearLayout.LayoutParams(MATCH, WRAP))
+                  root.addView(barBtn("فتح") {
+                      if (Prefs.checkPin(this, et.text.toString())) {
+                          unlocked = true
+                          ensureObserver()
+                          startUi()
+                          openPending()
+                      } else {
+                          toast("الرمز غير صحيح")
+                          et.setText("")
+                      }
+                  }, LinearLayout.LayoutParams(MATCH, WRAP))
+              }
+
+              // ---------- data ----------
+
+              private fun key(a: String) = Sms.key(a)
+
+              private fun loadThreads(): LinkedHashMap<String, MutableList<Msg>> {
+                  val map = LinkedHashMap<String, MutableList<Msg>>()
+                  for (m in Sms.loadAll(this, Prefs.int(this, Prefs.LIMIT, 5000))) {
+                      map.getOrPut(key(m.address)) { ArrayList() }.add(m)
+                  }
+                  return map
+              }
+
+              private fun loadContacts() {
+                  names.clear()
+                  contactsList = if (hasContacts()) Sms.contacts(this) else emptyList()
+                  if (Prefs.bool(this, Prefs.NAMES, true)) {
+                      for (c in contactsList) {
+                          val k = key(c.number)
+                          if (!names.containsKey(k)) names[k] = c.name
+                      }
+                  }
+              }
+
+              private fun nameFor(addr: String): String? = names[key(addr)]
+
+              private fun confirmThen(msg: String, action: () -> Unit) {
+                  if (!Prefs.bool(this, Prefs.CONFIRM, true)) {
+                      action()
+                      return
+                  }
+                  AlertDialog.Builder(this)
+                      .setTitle("تأكيد الحذف")
+                      .setMessage(msg)
+                      .setPositiveButton("حذف") { _, _ -> action() }
+                      .setNegativeButton("إلغاء", null)
+                      .show()
+              }
+
+              private fun deleteIds(ids: List<Long>): Boolean {
+                  if (!Sms.isDefault(this)) {
+                      toast("اجعل التطبيق افتراضياً حتى تتمكن من الحذف")
+                      return false
+                  }
+                  try {
+                      for (id in ids) {
+                          contentResolver.delete(
+                              Uri.withAppendedPath(Telephony.Sms.CONTENT_URI, id.toString()), null, null
+                          )
+                      }
+                  } catch (e: Exception) {
+                      toast("تعذر الحذف")
+                      return false
+                  }
+                  return true
+              }
+
+              // ---------- conversation list ----------
+
+              private fun showList() {
+                  begin(0)
+                  currentAddr = null
+                  msgBox = null
+                  scroll = null
+                  loadContacts()
+                  threads = loadThreads()
+
+                  val bar = topBar()
+                  bar.addView(tv("رسائلي", 20f, Color.WHITE), LinearLayout.LayoutParams(0, WRAP, 1f))
+                  bar.addView(barBtn("جهات") { showContacts() })
+                  bar.addView(barBtn("+ جديدة") { newMessageDialog() })
+                  bar.addView(barBtn("⚙") { showSettings() })
+                  root.addView(bar, LinearLayout.LayoutParams(MATCH, WRAP))
+
+                  if (!Sms.isDefault(this)) {
+                      val banner = tv("اضغط هنا لجعل التطبيق هو الافتراضي (للاستقبال والحذف والإشعارات)", 13f, Color.parseColor("#664D03"))
+                      banner.setBackgroundColor(Color.parseColor("#FFF3CD"))
+                      banner.setPadding(dp(16), dp(10), dp(16), dp(10))
+                      banner.setOnClickListener { requestDefault() }
+                      root.addView(banner, LinearLayout.LayoutParams(MATCH, WRAP))
+                  }
+
+                  root.addView(searchBox("ابحث بالاسم أو الرقم أو نص الرسالة", listQuery) { q ->
+                      listQuery = q
+                      renderList()
+                  }, LinearLayout.LayoutParams(MATCH, WRAP))
+
+                  val sv = ScrollView(this)
+                  val box = LinearLayout(this)
+                  box.orientation = LinearLayout.VERTICAL
+                  sv.addView(box, ViewGroup.LayoutParams(MATCH, WRAP))
+                  root.addView(sv, LinearLayout.LayoutParams(MATCH, 0, 1f))
+                  listBox = box
+                  renderList()
+              }
+
+              private fun renderList() {
+                  val box = listBox ?: return
+                  box.removeAllViews()
+                  val q = listQuery.trim().lowercase()
+                  val qd = q.filter { it.isDigit() }.trimStart('0')
+                  var entries = threads.entries.toList()
+                  if (Prefs.bool(this, Prefs.UNREAD_FIRST, false)) {
+                      entries = entries.sortedBy { e -> if (e.value.any { !it.sent && !it.read }) 0 else 1 }
+                  }
+                  var shown = 0
+                  for (en in entries) {
+                      val k = en.key
+                      val msgs = en.value
+                      val first = msgs[0]
+                      val name = names[k]
+                      var snippet = first
+                      if (q.isNotEmpty()) {
+                          val byName = name != null && name.lowercase().contains(q)
+                          val byNum = first.address.lowercase().contains(q) ||
+                              (qd.length >= 3 && k.contains(qd))
+                          val hit = msgs.firstOrNull { it.body.lowercase().contains(q) }
+                          if (!byName && !byNum && hit == null) continue
+                          if (!byName && !byNum && hit != null) snippet = hit
+                      }
+                      shown++
+                      val unread = msgs.any { !it.sent && !it.read }
+                      val title = name ?: Sms.disp(first.address)
+                      val sub = if (name != null) Sms.disp(first.address) else null
+                      val item = row(
+                          title, sub, snippet.body, fmtTime(snippet.date), unread,
+                          { showThread(first.address) },
+                          { threadMenu(title, first.address, msgs) }
+                      )
+                      box.addView(item, LinearLayout.LayoutParams(MATCH, WRAP))
+                      box.addView(divider(), LinearLayout.LayoutParams(MATCH, 1))
+                  }
+                  if (shown == 0) {
+                      val msg = if (q.isEmpty()) "لا توجد رسائل" else "لا توجد نتائج"
+                      box.addView(emptyText(msg), LinearLayout.LayoutParams(MATCH, WRAP))
+                  }
+              }
+
+              private fun threadMenu(title: String, addr: String, msgs: List<Msg>) {
+                  AlertDialog.Builder(this)
+                      .setTitle(title)
+                      .setItems(arrayOf("حذف المحادثة", "حظر الرقم")) { _, which ->
+                          if (which == 0) {
+                              confirmThen("حذف كل رسائل " + title + "؟") {
+                                  if (deleteIds(msgs.map { it.id })) refresh()
+                              }
+                          } else {
+                              Prefs.block(this, addr)
+                              toast("تم حظر الرقم")
+                          }
+                      }
+                      .show()
+              }
+
+              // ---------- contacts ----------
+
+              private fun showContacts() {
+                  begin(2)
+                  currentAddr = null
+                  listBox = null
+                  loadContacts()
+
+                  val bar = topBar()
+                  bar.addView(barBtn("رجوع") { showList() })
+                  val title = tv("جهات الاتصال (" + contactsList.size + ")", 18f, Color.WHITE)
+                  title.setPadding(dp(12), 0, dp(4), 0)
+                  bar.addView(title, LinearLayout.LayoutParams(0, WRAP, 1f))
+                  root.addView(bar, LinearLayout.LayoutParams(MATCH, WRAP))
+
+                  val box = LinearLayout(this)
+                  box.orientation = LinearLayout.VERTICAL
+
+                  fun render(q0: String) {
+                      box.removeAllViews()
+                      val q = q0.trim().lowercase()
+                      val qd = q.filter { it.isDigit() }.trimStart('0')
+                      var n = 0
+                      for (c in contactsList) {
+                          if (q.isNotEmpty()) {
+                              val okName = c.name.lowercase().contains(q)
+                              val okNum = c.number.contains(q) ||
+                                  (qd.length >= 3 && c.number.filter { it.isDigit() }.contains(qd))
+                              if (!okName && !okNum) continue
+                          }
+                          if (n >= 300) break
+                          n++
+                          val item = row(c.name, Sms.disp(c.number), null, null, false, { showThread(c.number) }, null)
+                          box.addView(item, LinearLayout.LayoutParams(MATCH, WRAP))
+                          box.addView(divider(), LinearLayout.LayoutParams(MATCH, 1))
+                      }
+                      if (n == 0) {
+                          box.addView(emptyText("لا توجد جهات اتصال"), LinearLayout.LayoutParams(MATCH, WRAP))
+                          if (!hasContacts()) {
+                              box.addView(barBtn("السماح بجهات الاتصال") { askPerms() }, LinearLayout.LayoutParams(MATCH, WRAP))
+                          }
+                      }
+                  }
+
+                  root.addView(searchBox("ابحث بالاسم أو الرقم", "") { q -> render(q) }, LinearLayout.LayoutParams(MATCH, WRAP))
+                  val sv = ScrollView(this)
+                  sv.addView(box, ViewGroup.LayoutParams(MATCH, WRAP))
+                  root.addView(sv, LinearLayout.LayoutParams(MATCH, 0, 1f))
+                  render("")
+              }
+
+              private fun newMessageDialog() {
+                  val et = EditText(this)
+                  et.inputType = InputType.TYPE_CLASS_PHONE
+                  et.hint = "رقم المستلم"
+                  AlertDialog.Builder(this)
+                      .setTitle("رسالة جديدة")
+                      .setView(et)
+                      .setPositiveButton("فتح") { _, _ ->
+                          val n = et.text.toString().trim()
+                          if (n.isNotEmpty()) showThread(n)
+                      }
+                      .setNeutralButton("من جهات الاتصال") { _, _ -> showContacts() }
+                      .setNegativeButton("إلغاء", null)
+                      .show()
+              }
+
+              // ---------- thread ----------
+
+              @Suppress("DEPRECATION")
+              private fun smsMgr(): SmsManager =
+                  if (Build.VERSION.SDK_INT >= 31) getSystemService(SmsManager::class.java)
+                  else SmsManager.getDefault()
+
+              private fun withSign(text: String): String {
+                  val sign = Prefs.str(this, Prefs.SIGN, "")
+                  return if (sign.isEmpty()) text else text + "\n" + sign
+              }
+
+              private fun showThread(addr: String) {
+                  begin(1)
+                  currentAddr = addr
+                  listBox = null
+                  if (names.isEmpty()) loadContacts()
+
+                  val bar = topBar()
+                  bar.addView(barBtn("رجوع") { showList() })
+                  val nm = nameFor(addr)
+                  val title = tv(if (nm != null) nm + "\n" + Sms.disp(addr) else Sms.disp(addr), 16f, Color.WHITE)
+                  title.setPadding(dp(12), 0, dp(4), 0)
+                  bar.addView(title, LinearLayout.LayoutParams(0, WRAP, 1f))
+                  root.addView(bar, LinearLayout.LayoutParams(MATCH, WRAP))
+
+                  val sv = ScrollView(this)
+                  val box = LinearLayout(this)
+                  box.orientation = LinearLayout.VERTICAL
+                  box.setPadding(dp(10), dp(10), dp(10), dp(10))
+                  sv.addView(box, ViewGroup.LayoutParams(MATCH, WRAP))
+                  root.addView(sv, LinearLayout.LayoutParams(MATCH, 0, 1f))
+                  scroll = sv
+                  msgBox = box
+
+                  val counter = tv("", 11f, fg3())
+                  counter.setPadding(dp(16), 0, dp(16), 0)
+                  if (Prefs.bool(this, Prefs.COUNTER, true)) {
+                      root.addView(counter, LinearLayout.LayoutParams(MATCH, WRAP))
+                  }
+
+                  val inputRow = LinearLayout(this)
+                  inputRow.orientation = LinearLayout.HORIZONTAL
+                  inputRow.gravity = Gravity.CENTER_VERTICAL
+                  inputRow.setPadding(dp(8), dp(6), dp(8), dp(6))
+                  val et = EditText(this)
+                  et.hint = "اكتب رسالة"
+                  et.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                  et.maxLines = 4
+                  styleInput(et)
+                  et.addTextChangedListener(object : TextWatcher {
+                      override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+                      override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
+                      override fun afterTextChanged(s: Editable?) {
+                          val t = s?.toString() ?: ""
+                          if (t.isEmpty()) {
+                              counter.text = ""
+                          } else {
+                              val parts = try {
+                                  smsMgr().divideMessage(withSign(t)).size
+                              } catch (e: Exception) {
+                                  1
+                              }
+                              counter.text = t.length.toString() + " حرف · " + parts + " رسالة"
+                          }
+                      }
+                  })
+                  val pre = pendingBody
+                  if (!pre.isNullOrEmpty()) {
+                      et.setText(pre)
+                      pendingBody = null
+                  }
+                  inputRow.addView(et, LinearLayout.LayoutParams(0, WRAP, 1f))
+                  inputRow.addView(barBtn("إرسال") {
+                      val t = et.text.toString().trim()
+                      if (t.isNotEmpty()) {
+                          if (sendSms(addr, t)) et.setText("")
+                      }
+                  })
+                  root.addView(inputRow, LinearLayout.LayoutParams(MATCH, WRAP))
+
+                  renderMessages()
+              }
+
+              private fun threadMessages(addr: String): List<Msg> {
+                  val k = key(addr)
+                  val prov = Sms.loadAll(this, Prefs.int(this, Prefs.LIMIT, 5000)).filter { key(it.address) == k }
+                  val extra = localSent.filter { l ->
+                      key(l.address) == k && prov.none { p ->
+                          p.sent && p.body == l.body && Math.abs(p.date - l.date) < 120000
+                      }
+                  }
+                  return (prov + extra).sortedBy { it.date }
+              }
+
+              private fun markRead(msgs: List<Msg>) {
+                  if (!Sms.isDefault(this)) return
+                  if (!Prefs.bool(this, Prefs.MARK_READ, true)) return
+                  for (m in msgs) {
+                      if (m.sent || m.read || m.id <= 0) continue
+                      try {
+                          val v = ContentValues()
+                          v.put(Telephony.Sms.READ, 1)
+                          v.put(Telephony.Sms.SEEN, 1)
+                          contentResolver.update(
+                              Uri.withAppendedPath(Telephony.Sms.CONTENT_URI, m.id.toString()), v, null, null
+                          )
+                      } catch (e: Exception) {
+                      }
+                  }
+              }
+
+              private fun messageMenu(m: Msg) {
+                  AlertDialog.Builder(this)
+                      .setItems(arrayOf("نسخ", "حذف")) { _, which ->
+                          if (which == 0) {
+                              val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                              cm.setPrimaryClip(ClipData.newPlainText("sms", m.body))
+                              toast("تم النسخ")
+                          } else {
+                              if (m.id > 0) {
+                                  confirmThen("حذف هذه الرسالة؟") {
+                                      if (deleteIds(listOf(m.id))) renderMessages()
+                                  }
+                              }
+                          }
+                      }
+                      .show()
+              }
+
+              private fun renderMessages() {
+                  val addr = currentAddr ?: return
+                  val box = msgBox ?: return
+                  box.removeAllViews()
+                  val maxW = (resources.displayMetrics.widthPixels * 0.75).toInt()
+                  val all = threadMessages(addr)
+                  for (m in all) {
+                      val wrap = LinearLayout(this)
+                      wrap.orientation = LinearLayout.VERTICAL
+
+                      val bubble = tv(m.body, 16f, if (m.sent) Color.WHITE else fg())
+                      bubble.maxWidth = maxW
+                      bubble.setPadding(dp(12), dp(8), dp(12), dp(8))
+                      val bgd = GradientDrawable()
+                      bgd.cornerRadius = dp(14).toFloat()
+                      bgd.setColor(if (m.sent) accent() else bubbleIn())
+                      bubble.background = bgd
+                      bubble.setOnLongClickListener {
+                          messageMenu(m)
+                          true
+                      }
+                      wrap.addView(bubble, LinearLayout.LayoutParams(WRAP, WRAP))
+                      wrap.addView(tv(fmtTime(m.date), 10f, fg3()), LinearLayout.LayoutParams(WRAP, WRAP))
+
+                      val lp = LinearLayout.LayoutParams(WRAP, WRAP)
+                      lp.gravity = if (m.sent) Gravity.END else Gravity.START
+                      lp.setMargins(0, dp(4), 0, dp(4))
+                      box.addView(wrap, lp)
+                  }
+                  scroll?.post { scroll?.fullScroll(View.FOCUS_DOWN) }
+                  markRead(all)
+              }
+
+              private fun sendSms(addr: String, text: String): Boolean {
+                  return try {
+                      val full = withSign(text)
+                      val sm = smsMgr()
+                      val parts = sm.divideMessage(full)
+                      sm.sendMultipartTextMessage(addr, null, parts, null, null)
+                      val now = System.currentTimeMillis()
+                      if (Sms.isDefault(this)) {
+                          val v = ContentValues()
+                          v.put(Telephony.Sms.ADDRESS, addr)
+                          v.put(Telephony.Sms.BODY, full)
+                          v.put(Telephony.Sms.DATE, now)
+                          v.put(Telephony.Sms.READ, 1)
+                          contentResolver.insert(Telephony.Sms.Sent.CONTENT_URI, v)
+                      } else {
+                          localSent.add(Msg(-1, addr, full, now, true, true))
+                      }
+                      renderMessages()
+                      true
+                  } catch (e: Exception) {
+                      toast("فشل الإرسال")
+                      false
+                  }
+              }
+
+              // ---------- settings ----------
+
+              private fun sSection(box: LinearLayout, title: String) {
+                  val t = tv(title, 13f, accent(), true)
+                  t.setPadding(dp(16), dp(20), dp(16), dp(6))
+                  box.addView(t, LinearLayout.LayoutParams(MATCH, WRAP))
+                  box.addView(divider(), LinearLayout.LayoutParams(MATCH, 1))
+              }
+
+              private fun sRow(box: LinearLayout, title: String, sub: String?, onClick: () -> Unit) {
+                  val item = LinearLayout(this)
+                  item.orientation = LinearLayout.VERTICAL
+                  item.setPadding(dp(16), dp(12), dp(16), dp(12))
+                  item.addView(tv(title, 16f, fg()))
+                  if (sub != null) item.addView(tv(sub, 12f, fg3()))
+                  item.setOnClickListener { onClick() }
+                  box.addView(item, LinearLayout.LayoutParams(MATCH, WRAP))
+                  box.addView(divider(), LinearLayout.LayoutParams(MATCH, 1))
+              }
+
+              private fun sSwitch(box: LinearLayout, title: String, sub: String?, checked: Boolean, onChange: (Boolean) -> Unit) {
+                  val item = LinearLayout(this)
+                  item.orientation = LinearLayout.HORIZONTAL
+                  item.gravity = Gravity.CENTER_VERTICAL
+                  item.setPadding(dp(16), dp(12), dp(16), dp(12))
+                  val col = LinearLayout(this)
+                  col.orientation = LinearLayout.VERTICAL
+                  col.addView(tv(title, 16f, fg()))
+                  if (sub != null) col.addView(tv(sub, 12f, fg3()))
+                  item.addView(col, LinearLayout.LayoutParams(0, WRAP, 1f))
+                  val sw = Switch(this)
+                  sw.isChecked = checked
+                  sw.setOnCheckedChangeListener { _, v -> onChange(v) }
+                  item.addView(sw)
+                  item.setOnClickListener { sw.toggle() }
+                  box.addView(item, LinearLayout.LayoutParams(MATCH, WRAP))
+                  box.addView(divider(), LinearLayout.LayoutParams(MATCH, 1))
+              }
+
+              private fun sPref(box: LinearLayout, title: String, sub: String?, key: String, def: Boolean, after: (() -> Unit)? = null) {
+                  sSwitch(box, title, sub, Prefs.bool(this, key, def)) { v ->
+                      Prefs.setBool(this, key, v)
+                      if (after != null) after()
+                  }
+              }
+
+              private fun idx(n: Int): IntArray = IntArray(n) { it }
+
+              private fun sChoice(box: LinearLayout, title: String, key: String, labels: Array<String>, vals: IntArray, def: Int) {
+                  var cur = vals.indexOf(Prefs.int(this, key, def))
+                  if (cur < 0) cur = 0
+                  sRow(box, title, labels[cur]) {
+                      AlertDialog.Builder(this)
+                          .setTitle(title)
+                          .setSingleChoiceItems(labels, cur) { d, which ->
+                              Prefs.setInt(this, key, vals[which])
+                              d.dismiss()
+                              showSettings()
+                          }
+                          .setNegativeButton("إلغاء", null)
+                          .show()
+                  }
+              }
+
+              private fun showSettings() {
+                  val keep = if (screen == 6) (settingsScroll?.scrollY ?: 0) else 0
+                  begin(6)
+                  currentAddr = null
+                  listBox = null
+                  msgBox = null
+
+                  val bar = topBar()
+                  bar.addView(barBtn("رجوع") { showList() })
+                  val title = tv("الإعدادات", 20f, Color.WHITE)
+                  title.setPadding(dp(12), 0, dp(4), 0)
+                  bar.addView(title, LinearLayout.LayoutParams(0, WRAP, 1f))
+                  root.addView(bar, LinearLayout.LayoutParams(MATCH, WRAP))
+
+                  val sv = ScrollView(this)
+                  val box = LinearLayout(this)
+                  box.orientation = LinearLayout.VERTICAL
+                  sv.addView(box, ViewGroup.LayoutParams(MATCH, WRAP))
+                  root.addView(sv, LinearLayout.LayoutParams(MATCH, 0, 1f))
+                  settingsScroll = sv
+
+                  val isDef = Sms.isDefault(this)
+                  sSection(box, "التطبيق الافتراضي")
+                  sRow(
+                      box,
+                      if (isDef) "رسائلي هو التطبيق الافتراضي ✓" else "اجعل رسائلي التطبيق الافتراضي",
+                      if (isDef) "الاستقبال والحذف والإشعارات تعمل" else "مطلوب للاستقبال والحذف والإشعارات"
+                  ) { if (!isDef) requestDefault() }
+
+                  sSection(box, "المظهر")
+                  sChoice(box, "السمة", Prefs.THEME, arrayOf("تلقائي (حسب النظام)", "فاتح", "داكن"), idx(3), 0)
+                  sChoice(box, "اللون الأساسي", Prefs.ACCENT, Prefs.ACCENT_NAMES, idx(Prefs.ACCENT_NAMES.size), 0)
+                  sChoice(box, "حجم الخط", Prefs.TEXT, arrayOf("صغير", "متوسط", "كبير", "كبير جداً"), idx(4), 1)
+                  sPref(box, "عرض أسماء جهات الاتصال", "إظهار الاسم بدل الرقم عند توفره", Prefs.NAMES, true)
+                  sPref(box, "نظام 24 ساعة", "عند الإيقاف يظهر الوقت بنظام 12 ساعة", Prefs.H24, true)
+
+                  sSection(box, "الإشعارات")
+                  sPref(box, "تفعيل الإشعارات", "إشعار عند وصول رسالة جديدة", Prefs.NOTIF, true)
+                  sPref(box, "إظهار نص الرسالة في الإشعار", "عند الإيقاف يظهر «رسالة جديدة» فقط", Prefs.PREVIEW, true)
+                  sRow(box, "الصوت والاهتزاز", "تخصيص نغمة الإشعار من إعدادات النظام") { openChannelSettings() }
+
+                  sSection(box, "الرسائل")
+                  val sign = Prefs.str(this, Prefs.SIGN, "")
+                  sRow(box, "توقيع الرسائل", if (sign.isEmpty()) "بدون توقيع" else sign) { signDialog() }
+                  sPref(box, "تعليم الرسائل كمقروءة عند الفتح", null, Prefs.MARK_READ, true)
+                  sPref(box, "تأكيد قبل الحذف", null, Prefs.CONFIRM, true)
+                  sPref(box, "عداد الأحرف", "عرض عدد الأحرف والرسائل أثناء الكتابة", Prefs.COUNTER, true)
+                  sPref(box, "غير المقروءة أولاً", "تثبيت المحادثات غير المقروءة في أعلى القائمة", Prefs.UNREAD_FIRST, false)
+                  sChoice(
+                      box, "عدد الرسائل المحمّلة", Prefs.LIMIT,
+                      arrayOf("1000", "3000", "5000", "10000"), intArrayOf(1000, 3000, 5000, 10000), 5000
+                  )
+
+                  sSection(box, "الخصوصية والأمان")
+                  sSwitch(box, "قفل التطبيق برمز", "يطلب الرمز عند كل فتح للتطبيق", Prefs.pinSet(this)) { v ->
+                      if (v) {
+                          pinPrompt("اختر رمزاً (4 أرقام على الأقل)") { p ->
+                              if (p.length >= 4) {
+                                  Prefs.setPin(this, p)
+                                  unlocked = true
+                                  toast("تم تفعيل القفل")
+                              } else {
+                                  toast("الرمز قصير")
+                              }
+                              showSettings()
+                          }
+                      } else {
+                          pinPrompt("أدخل الرمز الحالي") { p ->
+                              if (Prefs.checkPin(this, p)) {
+                                  Prefs.setPin(this, "")
+                                  toast("تم إلغاء القفل")
+                              } else {
+                                  toast("الرمز غير صحيح")
+                              }
+                              showSettings()
+                          }
+                      }
+                  }
+                  if (Prefs.pinSet(this)) {
+                      sRow(box, "تغيير الرمز", null) {
+                          pinPrompt("أدخل الرمز الحالي") { p ->
+                              if (Prefs.checkPin(this, p)) {
+                                  pinPrompt("أدخل الرمز الجديد") { n ->
+                                      if (n.length >= 4) {
+                                          Prefs.setPin(this, n)
+                                          toast("تم تغيير الرمز")
+                                      } else {
+                                          toast("الرمز قصير")
+                                      }
+                                      showSettings()
+                                  }
+                              } else {
+                                  toast("الرمز غير صحيح")
+                                  showSettings()
+                              }
+                          }
+                      }
+                  }
+                  sPref(
+                      box, "إخفاء المحتوى ومنع لقطات الشاشة", "يخفي التطبيق في قائمة التطبيقات الأخيرة",
+                      Prefs.SECURE, false
+                  ) { applySecure() }
+                  sRow(box, "الأرقام المحظورة", Prefs.blocked(this).size.toString() + " رقم (يعمل عند الاستخدام كتطبيق افتراضي)") {
+                      blockedDialog()
+                  }
+
+                  sSection(box, "البيانات")
+                  sRow(box, "حذف كل الرسائل", "يتطلب أن يكون التطبيق افتراضياً") { deleteAllDialog() }
+                  sRow(box, "إعادة ضبط الإعدادات", "الرمز والأرقام المحظورة لا تتأثر") {
+                      AlertDialog.Builder(this)
+                          .setTitle("إعادة ضبط الإعدادات")
+                          .setMessage("سيتم إرجاع كل الإعدادات إلى وضعها الأصلي.")
+                          .setPositiveButton("إعادة ضبط") { _, _ ->
+                              Prefs.reset(this)
+                              toast("تمت إعادة الضبط")
+                              showSettings()
+                          }
+                          .setNegativeButton("إلغاء", null)
+                          .show()
+                  }
+
+                  sSection(box, "النظام")
+                  sRow(box, "أذونات التطبيق", "الرسائل وجهات الاتصال والإشعارات") {
+                      ext(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + packageName)))
+                  }
+                  sRow(box, "تحسين البطارية", "اختر «غير مقيّد» ليستقبل التطبيق في الخلفية") {
+                      ext(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                  }
+
+                  sSection(box, "حول")
+                  val ver = try {
+                      packageManager.getPackageInfo(packageName, 0).versionName ?: ""
+                  } catch (e: Exception) {
+                      ""
+                  }
+                  sRow(box, "رسائلي", "النسخة " + ver) {}
+
+                  sv.post { sv.scrollTo(0, keep) }
+              }
+
+              private fun openChannelSettings() {
+                  val i = if (Build.VERSION.SDK_INT >= 26) {
+                      Notifier.ensureChannel(this)
+                      Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                          .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                          .putExtra(Settings.EXTRA_CHANNEL_ID, "sms")
+                  } else {
+                      Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + packageName))
+                  }
+                  ext(i)
+              }
+
+              private fun signDialog() {
+                  val et = EditText(this)
+                  et.setText(Prefs.str(this, Prefs.SIGN, ""))
+                  et.hint = "مثال: — أحمد"
+                  AlertDialog.Builder(this)
+                      .setTitle("توقيع الرسائل")
+                      .setMessage("يُضاف في آخر كل رسالة ترسلها. اتركه فارغاً لإلغائه.")
+                      .setView(et)
+                      .setPositiveButton("حفظ") { _, _ ->
+                          Prefs.setStr(this, Prefs.SIGN, et.text.toString().trim())
+                          showSettings()
+                      }
+                      .setNegativeButton("إلغاء", null)
+                      .show()
+              }
+
+              private fun pinPrompt(title: String, onOk: (String) -> Unit) {
+                  val et = EditText(this)
+                  et.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                  et.hint = "الرمز"
+                  AlertDialog.Builder(this)
+                      .setTitle(title)
+                      .setView(et)
+                      .setPositiveButton("تأكيد") { _, _ -> onOk(et.text.toString()) }
+                      .setNegativeButton("إلغاء") { _, _ -> showSettings() }
+                      .setOnCancelListener { showSettings() }
+                      .show()
+              }
+
+              private fun blockedDialog() {
+                  val list = Prefs.blocked(this)
+                  val b = AlertDialog.Builder(this).setTitle("الأرقام المحظورة (" + list.size + ")")
+                  if (list.isEmpty()) {
+                      b.setMessage("لا توجد أرقام محظورة")
+                  } else {
+                      b.setItems(list.map { Sms.disp(it) }.toTypedArray()) { _, i ->
+                          AlertDialog.Builder(this)
+                              .setTitle("إلغاء الحظر؟")
+                              .setMessage(list[i])
+                              .setPositiveButton("إلغاء الحظر") { _, _ ->
+                                  Prefs.unblock(this, list[i])
+                                  showSettings()
+                              }
+                              .setNegativeButton("إغلاق", null)
+                              .show()
+                      }
+                  }
+                  b.setPositiveButton("إضافة رقم") { _, _ -> addBlockDialog() }
+                  b.setNegativeButton("إغلاق") { _, _ -> showSettings() }
+                  b.show()
+              }
+
+              private fun addBlockDialog() {
+                  val et = EditText(this)
+                  et.inputType = InputType.TYPE_CLASS_PHONE
+                  et.hint = "الرقم المراد حظره"
+                  AlertDialog.Builder(this)
+                      .setTitle("حظر رقم")
+                      .setView(et)
+                      .setPositiveButton("حظر") { _, _ ->
+                          val n = et.text.toString().trim()
+                          if (n.isNotEmpty()) Prefs.block(this, n)
+                          showSettings()
+                      }
+                      .setNegativeButton("إلغاء", null)
+                      .show()
+              }
+
+              private fun deleteAllDialog() {
+                  AlertDialog.Builder(this)
+                      .setTitle("حذف كل الرسائل")
+                      .setMessage("سيتم حذف جميع الرسائل من الجهاز نهائياً ولا يمكن التراجع.")
+                      .setPositiveButton("حذف الكل") { _, _ ->
+                          if (!Sms.isDefault(this)) {
+                              toast("اجعل التطبيق افتراضياً أولاً")
+                          } else {
+                              try {
+                                  contentResolver.delete(Telephony.Sms.CONTENT_URI, null, null)
+                                  toast("تم حذف كل الرسائل")
+                              } catch (e: Exception) {
+                                  toast("تعذر الحذف")
+                              }
+                          }
+                      }
+                      .setNegativeButton("إلغاء", null)
+                      .show()
+              }
+          }
+          EOF
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+      - name: Publish APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}
+          name: MySMS v${{ github.run_number }}
+          files: app/build/outputs/apk/debug/app-debug.apk
